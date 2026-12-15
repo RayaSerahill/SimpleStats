@@ -3,6 +3,7 @@ using System.Collections;
 using System.Collections.Generic;
 using System.Linq;
 using ECommons.Logging;
+using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 
 namespace sbjStats;
@@ -40,6 +41,11 @@ public static class SimpleBlackjackPayloadConverter
             _ => [],
         };
 
+#if DEBUG
+        // Before conversion: ToRecording strips Hands off the record.
+        DebugLogRaw(source, records);
+#endif
+
         var fallbackHands = 0;
         var result = new List<StatsRecording>(records.Count);
         foreach (var record in records)
@@ -47,6 +53,10 @@ public static class SimpleBlackjackPayloadConverter
 
         if (fallbackHands > 0)
             PluginLog.Warning($"SimpleBlackjack {source}: hand member names did not match HandStat, mapped {fallbackHands} hand(s) by position.");
+
+#if DEBUG
+        DebugLogConverted(source, result, fallbackHands);
+#endif
 
         return result;
     }
@@ -82,7 +92,12 @@ public static class SimpleBlackjackPayloadConverter
     }
 
     /// <summary>
-    /// Known layout: PlayerName, Cards, SplitNum, Bet, Payout, IsDoubleDown, Result, Dealer, then any newer fields.
+    /// Maps an obfuscated hand by position, anchored on its two booleans so fields SimpleBlackjack
+    /// inserts between releases do not shift the rest:
+    /// PlayerName (string), Cards (array), SplitNum, Bet, Payout (ints), IsDoubleDown (1st bool),
+    /// Result (last int before the 2nd bool), Dealer (2nd bool), then any newer fields.
+    /// Older builds: ..., IsDoubleDown@5, Result@6, Dealer@7.
+    /// 1.3.4.31: ..., IsDoubleDown@5, unknown int@6, Result@7, Dealer@8, unknown int@9.
     /// </summary>
     private static HandStat HandFromPosition(JObject hand)
     {
@@ -96,11 +111,70 @@ public static class SimpleBlackjackPayloadConverter
         stat.SplitNum = Int(values, 2);
         stat.Bet = Int(values, 3);
         stat.Payout = Int(values, 4);
-        stat.IsDoubleDown = Bool(values, 5);
-        stat.Result = (Result)Int(values, 6);
-        stat.Dealer = Bool(values, 7);
+
+        var bools = values
+            .Select((v, i) => (v, i))
+            .Where(x => x.v.Type == JTokenType.Boolean)
+            .Select(x => x.i)
+            .ToList();
+
+        if (bools.Count < 2)
+        {
+            // Not a layout we recognise: fall back to the original fixed positions.
+            stat.IsDoubleDown = Bool(values, 5);
+            stat.Result = (Result)Int(values, 6);
+            stat.Dealer = Bool(values, 7);
+            return stat;
+        }
+
+        var doubleDownIndex = bools[0];
+        var dealerIndex = bools[1];
+        stat.IsDoubleDown = Bool(values, doubleDownIndex);
+        stat.Dealer = Bool(values, dealerIndex);
+
+        var resultIndex = Enumerable.Range(doubleDownIndex + 1, dealerIndex - doubleDownIndex - 1)
+            .LastOrDefault(i => values[i].Type == JTokenType.Integer, -1);
+        stat.Result = resultIndex >= 0 ? (Result)Int(values, resultIndex) : default;
         return stat;
     }
+
+#if DEBUG
+    private const string DebugTag = "[SBJ-DEBUG]";
+
+    /// <summary>Logs what SimpleBlackjack actually sent, untouched, so its layout can be compared with HandStat.</summary>
+    private static void DebugLogRaw(string source, List<JObject> records)
+    {
+        PluginLog.Information($"{DebugTag} {source}: received {records.Count} record(s).");
+        if (records.FirstOrDefault() is not { } first)
+            return;
+
+        var recordLayout = string.Join(", ", first.Properties().Select((p, i) => $"{i}:{p.Name}={p.Value.Type}"));
+        PluginLog.Information($"{DebugTag} {source} record[0] member layout: {recordLayout}");
+
+        if (first[nameof(StatsRecording.Hands)] is JArray { Count: > 0 } hands && hands[0] is JObject hand)
+        {
+            var handLayout = string.Join(", ", hand.Properties().Select((p, i) => $"{i}:{p.Name}={p.Value.Type}"));
+            var matched = ExpectedHandNames.Where(name => hand[name] is not null).ToList();
+            PluginLog.Information($"{DebugTag} {source} hand[0] member layout: {handLayout}");
+            PluginLog.Information($"{DebugTag} {source} hand[0] expected names present: " +
+                                  $"{(matched.Count == 0 ? "none (positional mapping)" : string.Join(", ", matched))}");
+        }
+
+        PluginLog.Information($"{DebugTag} {source} raw record[0]: {first.ToString(Formatting.None)}");
+    }
+
+    /// <summary>Logs the converted result, which is what gets uploaded, for comparison with the raw record.</summary>
+    private static void DebugLogConverted(string source, List<StatsRecording> result, int fallbackHands)
+    {
+        var totalHands = result.Sum(r => r.Hands.Count);
+        var withoutDealer = result.Count(r => r.Hands.Count > 0 && !r.Hands.Any(h => h.Dealer));
+        PluginLog.Information($"{DebugTag} {source}: {totalHands} hand(s), {fallbackHands} mapped by position, " +
+                              $"{totalHands - fallbackHands} by name; {withoutDealer}/{result.Count} record(s) have no Dealer=true hand.");
+
+        if (result.FirstOrDefault() is { } first)
+            PluginLog.Information($"{DebugTag} {source} converted record[0]: {JsonConvert.SerializeObject(first)}");
+    }
+#endif
 
     private static JToken? At(List<JToken> values, int index) => index < values.Count ? values[index] : null;
 
